@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: pip install -q requests cryptography
-      - run: python post_gh.py post
+      - run: python -u post_gh.py post
         env:
           POST_ID: ${{ inputs.id }}
           DRY: ${{ inputs.dry }}
