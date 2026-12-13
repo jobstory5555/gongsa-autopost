@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: pip install -q requests
-      - run: python post_gh.py scan
+      - run: python -u post_gh.py scan
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
