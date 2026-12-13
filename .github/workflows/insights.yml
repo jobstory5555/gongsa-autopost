@@ -1,0 +1,38 @@
+name: insights
+on:
+  schedule:
+    - cron: "23 21 * * *"   # 한국 06:23 매일: 어제 하루 계정 수치 + 게시물별 누적 수치 저장
+  workflow_dispatch:
+concurrency:
+  group: insights
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q requests cryptography
+      - run: python -u insights.py collect
+        env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          POST_KEY: ${{ secrets.POST_KEY }}
+      - name: 저장 (scan·post 가 같은 때 올려도 충돌 없게 다시 받아 얹음)
+        if: always()
+        run: |
+          [ -f insights.bin ] || exit 0
+          git config user.name "gongsa-bot"
+          git config user.email "gongsa-bot@users.noreply.github.com"
+          cp insights.bin /tmp/insights.bin
+          for i in 1 2 3 4 5 6; do
+            git fetch -q origin main && git reset -q --hard origin/main
+            cp /tmp/insights.bin insights.bin
+            git add insights.bin
+            git diff --cached --quiet && exit 0
+            git commit -q -m "인사이트 $(TZ=Asia/Seoul date +%m-%d)"
+            git push -q origin HEAD:main && exit 0
+            sleep 5
+          done
+          exit 1
