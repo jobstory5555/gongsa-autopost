@@ -30,6 +30,10 @@ def now():
     return datetime.now(KST)
 
 
+def say(*a):
+    print(now().strftime("%H:%M:%S"), *a, flush=True)
+
+
 def due(it):
     return datetime.strptime(it["시각"], "%Y-%m-%d %H:%M").replace(tzinfo=KST)
 
@@ -109,7 +113,7 @@ def scan():
 # ---------------- post ----------------
 def ig(method, path, **params):
     params["access_token"] = IG
-    r = requests.request(method, f"{API}/{path}", params=params, timeout=120)
+    r = requests.request(method, f"{API}/{path}", params=params, timeout=(20, 90))
     j = r.json()
     if "error" in j:
         raise RuntimeError(f"{path}: {j['error'].get('message', j['error'])}")
@@ -117,6 +121,7 @@ def ig(method, path, **params):
 
 
 def download(pid):
+    say("영상 내려받기")
     rel = gh("GET", f"/releases/tags/v-{pid}").json()
     asset = next(a for a in rel["assets"] if a["name"] == "video.bin")
     r = gh("GET", f"/releases/assets/{asset['id']}", headers={"Accept": "application/octet-stream"})
@@ -127,6 +132,7 @@ def download(pid):
 
 def upload(it, data):
     """컨테이너 만들고 영상 올리고 처리 끝날 때까지 기다림 → 컨테이너 id"""
+    say("인스타 계정 확인")
     name = ig("GET", UID, fields="username")["username"]
     if name != EXPECT:
         raise SystemExit(f"계정 불일치 @{name}")
@@ -135,17 +141,23 @@ def upload(it, data):
            thumb_offset=str(int(s["썸네일초"] * 1000)), share_to_feed="true")
     cid = c["id"]
     uri = c.get("uri") or f"https://rupload.facebook.com/ig-api-upload/v23.0/{cid}"
-    r = requests.post(uri, data=data, timeout=600,
-                      headers={"Authorization": f"OAuth {IG}", "offset": "0", "file_size": str(len(data))})
-    print("rupload", r.status_code, r.text[:200])   # 400 ProcessingFailedError여도 실제로는 올라가는 경우가 있어 상태로 판단
-    for _ in range(120):
+    say("컨테이너", cid, "→ 영상 올리기", len(data) // 1024, "KB")
+    try:
+        r = requests.post(uri, data=data, timeout=(20, 180),
+                          headers={"Authorization": f"OAuth {IG}", "offset": "0", "file_size": str(len(data))})
+        say("rupload 응답", r.status_code, r.text[:200])   # 400 ProcessingFailedError여도 실제로는 올라가는 경우가 있어 상태로 판단
+    except requests.exceptions.RequestException as e:
+        say("rupload 응답 없음 (상태로 확인):", type(e).__name__)
+    for k in range(60):
         s = ig("GET", cid, fields="status_code")["status_code"]
+        if k % 6 == 0:
+            say("처리 상태", s)
         if s == "FINISHED":
             return cid
         if s in ("ERROR", "EXPIRED"):
             raise RuntimeError(f"처리 실패 {s}")
         time.sleep(5)
-    raise RuntimeError("처리 시간 초과")
+    raise RuntimeError("처리 시간 초과 (5분)")
 
 
 def post(pid, dry):
@@ -172,8 +184,9 @@ def post(pid, dry):
             raise
         except Exception as e:
             err = str(e)[:200]
-            print(f"{attempt + 1}번째 실패: {err}")
-            time.sleep(120)
+            say(f"{attempt + 1}번째 실패: {err}")
+            if attempt < 2:
+                time.sleep(60)
     if not cid:
         return set_item(pid, 상태="실패", 결과=f"{stamp()} 업로드 실패: {err}")
     if dry:
