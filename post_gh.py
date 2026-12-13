@@ -1,0 +1,201 @@
+# 신비한 공공사전 (@gong.gong.zip) 인스타 예약 게시 - GitHub Actions에서 실행
+#   python post_gh.py scan          (scan.yml, 30분마다) 5시간 안에 올릴 예약을 post.yml로 넘김 · 3시간 넘게 늦은 건 '놓침'
+#   python post_gh.py post <id>     (post.yml) 예약 시각까지 기다렸다가 게시. DRY=1이면 업로드·처리까지만 (시험)
+# 예약 목록: schedule.json (검토 페이지가 올림). 영상: 릴리스 v-<id>의 video.bin (게시 후 지움)
+# 공개 저장소라서 영상(video.bin)과 캡션·커버(schedule.json의 "내용")는 암호화돼 있다. 열쇠는 비밀값 POST_KEY에만 있다.
+import json, os, re, subprocess, sys, time
+from datetime import datetime, timedelta, timezone
+import requests
+
+KST = timezone(timedelta(hours=9))
+API = "https://graph.facebook.com/v23.0"
+UID = "17841480397651633"          # @gong.gong.zip
+EXPECT = "gong.gong.zip"
+REPO = os.environ["REPO"]
+GH = os.environ["GH_TOKEN"]
+IG = os.environ.get("IG_TOKEN", "")
+KEY = os.environ.get("POST_KEY", "")
+
+
+def secret(it):
+    """암호화된 내용(캡션·커버 초) 풀기"""
+    from cryptography.fernet import Fernet
+    return json.loads(Fernet(KEY.encode()).decrypt(it["내용"].encode()))
+SCHED = "schedule.json"
+LATE = timedelta(hours=3)            # 이보다 늦으면 올리지 않음
+WINDOW = timedelta(hours=5)          # 이만큼 앞서 post.yml을 띄워 기다리게 함 (작업 최대 6시간)
+
+
+def now():
+    return datetime.now(KST)
+
+
+def due(it):
+    return datetime.strptime(it["시각"], "%Y-%m-%d %H:%M").replace(tzinfo=KST)
+
+
+def stamp():
+    return now().strftime("%m-%d %H:%M")
+
+
+def git(*a):
+    return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout
+
+
+def load():
+    with open(SCHED, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def change(msg, fn):
+    """최신 schedule.json을 받아 fn(items)로 고치고 올린다. fn이 False면 아무것도 안 함. 충돌이면 다시."""
+    for _ in range(6):
+        git("fetch", "-q", "origin", "main")
+        git("reset", "-q", "--hard", "origin/main")
+        items = load()
+        if not fn(items):
+            return False
+        with open(SCHED, "w", encoding="utf-8") as fh:
+            json.dump(items, fh, ensure_ascii=False, indent=1)
+        git("add", SCHED)
+        git("commit", "-q", "-m", msg)
+        if subprocess.run(["git", "push", "-q", "origin", "HEAD:main"], capture_output=True).returncode == 0:
+            return True
+        time.sleep(4)
+    raise RuntimeError("schedule.json push 실패")
+
+
+def set_item(pid, only_if=None, **kw):
+    def fn(items):
+        for it in items:
+            if it["id"] == pid and (only_if is None or it["상태"] in only_if):
+                it.update(kw)
+                return True
+        return False
+    return change(f"{pid}: {kw.get('상태', '갱신')}", fn)
+
+
+def gh(method, path, **kw):
+    h = {"Authorization": f"Bearer {GH}", "Accept": "application/vnd.github+json"}
+    h.update(kw.pop("headers", {}))
+    return requests.request(method, f"https://api.github.com/repos/{REPO}{path}", headers=h, timeout=120, **kw)
+
+
+def dispatch(pid):
+    r = gh("POST", "/actions/workflows/post.yml/dispatches", json={"ref": "main", "inputs": {"id": pid}})
+    print("dispatch", pid, r.status_code, r.text[:200])
+    return r.status_code == 204
+
+
+# ---------------- scan ----------------
+def scan():
+    n = now()
+    for it in load():
+        if it["상태"] != "대기":
+            continue
+        d = due(it)
+        if n - d > LATE:
+            set_item(it["id"], ["대기"], 상태="놓침", 결과=f"{stamp()} 3시간 넘게 늦어 게시 안 함")
+            continue
+        if d - n > WINDOW:
+            continue
+        sent = it.get("dispatched")
+        stale = sent and n - datetime.fromisoformat(sent) > timedelta(minutes=20) and n > d + timedelta(minutes=15)
+        if not sent or stale:   # 아직 안 넘겼거나, 넘겼는데 시각이 한참 지나도 그대로면 다시 넘김 (게시 쪽에서 중복은 막음)
+            if dispatch(it["id"]):
+                set_item(it["id"], ["대기"], dispatched=n.isoformat(timespec="seconds"))
+
+
+# ---------------- post ----------------
+def ig(method, path, **params):
+    params["access_token"] = IG
+    r = requests.request(method, f"{API}/{path}", params=params, timeout=120)
+    j = r.json()
+    if "error" in j:
+        raise RuntimeError(f"{path}: {j['error'].get('message', j['error'])}")
+    return j
+
+
+def download(pid):
+    rel = gh("GET", f"/releases/tags/v-{pid}").json()
+    asset = next(a for a in rel["assets"] if a["name"] == "video.bin")
+    r = gh("GET", f"/releases/assets/{asset['id']}", headers={"Accept": "application/octet-stream"})
+    r.raise_for_status()
+    from cryptography.fernet import Fernet
+    return rel["id"], Fernet(KEY.encode()).decrypt(r.content)
+
+
+def upload(it, data):
+    """컨테이너 만들고 영상 올리고 처리 끝날 때까지 기다림 → 컨테이너 id"""
+    name = ig("GET", UID, fields="username")["username"]
+    if name != EXPECT:
+        raise SystemExit(f"계정 불일치 @{name}")
+    s = secret(it)
+    c = ig("POST", f"{UID}/media", media_type="REELS", upload_type="resumable", caption=s["캡션"],
+           thumb_offset=str(int(s["썸네일초"] * 1000)), share_to_feed="true")
+    cid = c["id"]
+    uri = c.get("uri") or f"https://rupload.facebook.com/ig-api-upload/v23.0/{cid}"
+    r = requests.post(uri, data=data, timeout=600,
+                      headers={"Authorization": f"OAuth {IG}", "offset": "0", "file_size": str(len(data))})
+    print("rupload", r.status_code, r.text[:200])   # 400 ProcessingFailedError여도 실제로는 올라가는 경우가 있어 상태로 판단
+    for _ in range(120):
+        s = ig("GET", cid, fields="status_code")["status_code"]
+        if s == "FINISHED":
+            return cid
+        if s in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"처리 실패 {s}")
+        time.sleep(5)
+    raise RuntimeError("처리 시간 초과")
+
+
+def post(pid, dry):
+    it = next((i for i in load() if i["id"] == pid), None)
+    if not it or it["상태"] != "대기":
+        return print("대기 상태가 아님:", it and it["상태"])
+    wait = (due(it) - now()).total_seconds()
+    if wait > 0 and not dry:
+        print(f"{wait / 60:.1f}분 기다림 → {it['시각']}")
+        time.sleep(wait)
+    if now() - due(it) > LATE and not dry:
+        return set_item(pid, ["대기"], 상태="놓침", 결과=f"{stamp()} 3시간 넘게 늦어 게시 안 함")
+    # 잠금: 다른 실행이 먼저 집었으면 여기서 멈춘다 (중복 게시 방지)
+    if not set_item(pid, ["대기"], 상태="게시 중", 결과=f"{stamp()} 업로드 시작"):
+        return print("이미 다른 실행이 처리 중")
+    rid, data = download(pid)
+    it = next(i for i in load() if i["id"] == pid)
+    cid, err = None, ""
+    for attempt in range(3):
+        try:
+            cid = upload(it, data)
+            break
+        except SystemExit:
+            raise
+        except Exception as e:
+            err = str(e)[:200]
+            print(f"{attempt + 1}번째 실패: {err}")
+            time.sleep(120)
+    if not cid:
+        return set_item(pid, 상태="실패", 결과=f"{stamp()} 업로드 실패: {err}")
+    if dry:
+        set_item(pid, 상태="시험 완료", 결과=f"{stamp()} 업로드·처리 성공 (게시 안 함, 컨테이너 {cid})")
+    else:
+        try:
+            mid = ig("POST", f"{UID}/media_publish", creation_id=cid)["id"]
+        except Exception as e:   # 게시 단계 오류는 실제로 올라갔을 수 있어 다시 시도하지 않음
+            return set_item(pid, 상태="실패", 결과=f"{stamp()} 게시 단계 오류 (앱에서 올라갔는지 확인): {str(e)[:150]}")
+        link = ig("GET", mid, fields="permalink").get("permalink", "")
+        set_item(pid, 상태="게시 완료", 결과=f"{stamp()} 게시 완료", media_id=mid, 링크=link)
+    gh("DELETE", f"/releases/{rid}")                  # 영상은 게시 후 지운다
+    gh("DELETE", f"/git/refs/tags/v-{pid}")
+
+
+if __name__ == "__main__":
+    git("config", "user.name", "gongsa-bot")
+    git("config", "user.email", "gongsa-bot@users.noreply.github.com")
+    if sys.argv[1] == "scan":
+        scan()
+    else:
+        pid = os.environ.get("POST_ID", "")
+        if not re.fullmatch(r"p\d{14}", pid):
+            sys.exit("잘못된 id")
+        post(pid, os.environ.get("DRY") == "1")
