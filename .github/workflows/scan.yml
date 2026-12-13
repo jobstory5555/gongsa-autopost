@@ -1,0 +1,22 @@
+name: scan
+on:
+  schedule:
+    - cron: "7,37 * * * *"   # 30분마다: 5시간 안에 올릴 예약을 post로 넘김 (GitHub 예약 실행은 늦게 돌 수 있어서 미리 넘겨 기다리게 함)
+  workflow_dispatch:
+concurrency:
+  group: scan
+  cancel-in-progress: false
+permissions:
+  contents: write
+  actions: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q requests
+      - run: python post_gh.py scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
