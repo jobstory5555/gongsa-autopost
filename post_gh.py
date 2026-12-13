@@ -3,6 +3,7 @@
 #   python post_gh.py post <id>     (post.yml) 예약 시각까지 기다렸다가 게시. DRY=1이면 업로드·처리까지만 (시험)
 # 예약 목록: schedule.json (검토 페이지가 올림). 영상: 릴리스 v-<id>의 video.bin (게시 후 지움)
 # 공개 저장소라서 영상(video.bin)과 캡션·커버(schedule.json의 "내용")는 암호화돼 있다. 열쇠는 비밀값 POST_KEY에만 있다.
+# 게시 순간에만 풀린 영상(video.mp4)을 30초쯤 올려 인스타가 가져가게 하고 바로 지운다.
 import json, os, re, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 import requests
@@ -130,34 +131,62 @@ def download(pid):
     return rel["id"], Fernet(KEY.encode()).decrypt(r.content)
 
 
-def upload(it, data):
-    """컨테이너 만들고 영상 올리고 처리 끝날 때까지 기다림 → 컨테이너 id"""
+def temp_url(rid, data):
+    """암호를 푼 영상을 릴리스에 잠깐 올려 인스타가 가져갈 주소를 만든다 → (자산 id, 주소). 가져가면 바로 지운다."""
+    rel = gh("GET", f"/releases/{rid}").json()
+    for a in rel["assets"]:
+        if a["name"] == "video.mp4":   # 앞선 시도에서 남은 것
+            gh("DELETE", f"/releases/assets/{a['id']}")
+    a = requests.post(rel["upload_url"].split("{")[0], params={"name": "video.mp4"}, data=data, timeout=(20, 300),
+                      headers={"Authorization": f"Bearer {GH}", "Content-Type": "video/mp4"}).json()
+    r = gh("GET", f"/releases/assets/{a['id']}", headers={"Accept": "application/octet-stream"}, allow_redirects=False)
+    if "Location" not in r.headers:
+        gh("DELETE", f"/releases/assets/{a['id']}")
+        raise RuntimeError(f"임시 주소 못 만듦 {r.status_code}")
+    return a["id"], r.headers["Location"]
+
+
+def upload(it, data, rid, way):
+    """컨테이너 만들고 영상 넘기고 처리 끝날 때까지 기다림 → 컨테이너 id
+    way="url": 임시 주소를 주면 인스타가 가져감 (2026-12-13 시험: 30초 안에 FINISHED)
+    way="rupload": 영상을 직접 보냄 (400 ProcessingFailedError가 자주 나고 처리 중에서 안 넘어가는 일이 있어 마지막 수단)"""
     say("인스타 계정 확인")
     name = ig("GET", UID, fields="username")["username"]
     if name != EXPECT:
         raise SystemExit(f"계정 불일치 @{name}")
     s = secret(it)
-    c = ig("POST", f"{UID}/media", media_type="REELS", upload_type="resumable", caption=s["캡션"],
-           thumb_offset=str(int(s["썸네일초"] * 1000)), share_to_feed="true")
-    cid = c["id"]
-    uri = c.get("uri") or f"https://rupload.facebook.com/ig-api-upload/v23.0/{cid}"
-    say("컨테이너", cid, "→ 영상 올리기", len(data) // 1024, "KB")
+    opt = dict(media_type="REELS", caption=s["캡션"], thumb_offset=str(int(s["썸네일초"] * 1000)), share_to_feed="true")
+    aid = None
     try:
-        r = requests.post(uri, data=data, timeout=(20, 180),
-                          headers={"Authorization": f"OAuth {IG}", "offset": "0", "file_size": str(len(data))})
-        say("rupload 응답", r.status_code, r.text[:200])   # 400 ProcessingFailedError여도 실제로는 올라가는 경우가 있어 상태로 판단
-    except requests.exceptions.RequestException as e:
-        say("rupload 응답 없음 (상태로 확인):", type(e).__name__)
-    for k in range(60):
-        s = ig("GET", cid, fields="status_code")["status_code"]
-        if k % 6 == 0:
-            say("처리 상태", s)
-        if s == "FINISHED":
-            return cid
-        if s in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"처리 실패 {s}")
-        time.sleep(5)
-    raise RuntimeError("처리 시간 초과 (5분)")
+        if way == "url":
+            aid, url = temp_url(rid, data)
+            cid = ig("POST", f"{UID}/media", video_url=url, **opt)["id"]
+            say("컨테이너", cid, "← 인스타가 임시 주소에서 영상 가져가는 중", len(data) // 1024, "KB")
+        else:
+            c = ig("POST", f"{UID}/media", upload_type="resumable", **opt)
+            cid = c["id"]
+            uri = c.get("uri") or f"https://rupload.facebook.com/ig-api-upload/v23.0/{cid}"
+            say("컨테이너", cid, "→ 영상 직접 올리기", len(data) // 1024, "KB")
+            try:
+                r = requests.post(uri, data=data, timeout=(20, 180),
+                                  headers={"Authorization": f"OAuth {IG}", "offset": "0", "file_size": str(len(data))})
+                say("rupload 응답", r.status_code, r.text[:200])   # 400이어도 실제로는 올라가는 경우가 있어 상태로 판단
+            except requests.exceptions.RequestException as e:
+                say("rupload 응답 없음 (상태로 확인):", type(e).__name__)
+        for k in range(60):
+            st = ig("GET", cid, fields="status_code")["status_code"]
+            if k % 6 == 0 or st != "IN_PROGRESS":
+                say("처리 상태", st)
+            if st == "FINISHED":
+                return cid
+            if st in ("ERROR", "EXPIRED"):
+                raise RuntimeError(f"처리 실패 {st}")
+            time.sleep(5)
+        raise RuntimeError("처리 시간 초과 (5분)")
+    finally:
+        if aid:   # 풀린 영상은 인스타가 가져가자마자(또는 실패하면 바로) 지운다
+            gh("DELETE", f"/releases/assets/{aid}")
+            say("임시 주소 지움")
 
 
 def post(pid, dry):
@@ -176,9 +205,9 @@ def post(pid, dry):
     rid, data = download(pid)
     it = next(i for i in load() if i["id"] == pid)
     cid, err = None, ""
-    for attempt in range(3):
+    for attempt, way in enumerate(("url", "url", "rupload")):
         try:
-            cid = upload(it, data)
+            cid = upload(it, data, rid, way)
             break
         except SystemExit:
             raise
