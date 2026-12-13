@@ -1,0 +1,35 @@
+name: post
+run-name: "게시 ${{ inputs.id }}${{ inputs.dry == '1' && ' (시험)' || '' }}"
+on:
+  workflow_dispatch:
+    inputs:
+      id:
+        description: "예약 id (p + 14자리)"
+        required: true
+        type: string
+      dry:
+        description: "1이면 업로드·처리까지만 (게시 안 함)"
+        required: false
+        default: ""
+        type: string
+concurrency:
+  group: post-${{ inputs.id }}
+  cancel-in-progress: false
+permissions:
+  contents: write
+  actions: write
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q requests cryptography
+      - run: python post_gh.py post
+        env:
+          POST_ID: ${{ inputs.id }}
+          DRY: ${{ inputs.dry }}
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          POST_KEY: ${{ secrets.POST_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
