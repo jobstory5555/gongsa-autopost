@@ -168,6 +168,9 @@ def upload(it, data, rid, way):
         raise SystemExit(f"계정 불일치 @{name}")
     s = secret(it)
     opt = dict(media_type="REELS", caption=s["캡션"], thumb_offset=str(int(s["썸네일초"] * 1000)), share_to_feed="true")
+    if s.get("AI표시"):   # 인스타 AI 사용 표시 (예약 창 체크칸, 2026-12-30)
+        opt["is_ai_generated"] = "true"
+        say("AI 표시 켬")
     aid = pic = None
     try:
         if s.get("커버그림"):   # 커버 그림이 있으면 '몇 초 장면' 대신 그 그림을 쓴다 (둘 다 주면 인스타가 cover_url을 씀)
