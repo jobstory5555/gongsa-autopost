@@ -131,14 +131,24 @@ def download(pid):
     return rel["id"], Fernet(KEY.encode()).decrypt(r.content)
 
 
-def temp_url(rid, data):
+def cover_data(pid):
+    """따로 만든 커버 그림 (릴리스의 cover.bin, 2027-01-02)"""
+    rel = gh("GET", f"/releases/tags/v-{pid}").json()
+    asset = next(a for a in rel["assets"] if a["name"] == "cover.bin")
+    r = gh("GET", f"/releases/assets/{asset['id']}", headers={"Accept": "application/octet-stream"})
+    r.raise_for_status()
+    from cryptography.fernet import Fernet
+    return Fernet(KEY.encode()).decrypt(r.content)
+
+
+def temp_url(rid, data, name="video.mp4", mime="video/mp4"):
     """암호를 푼 영상을 릴리스에 잠깐 올려 인스타가 가져갈 주소를 만든다 → (자산 id, 주소). 가져가면 바로 지운다."""
     rel = gh("GET", f"/releases/{rid}").json()
     for a in rel["assets"]:
-        if a["name"] == "video.mp4":   # 앞선 시도에서 남은 것
+        if a["name"] == name:   # 앞선 시도에서 남은 것
             gh("DELETE", f"/releases/assets/{a['id']}")
-    a = requests.post(rel["upload_url"].split("{")[0], params={"name": "video.mp4"}, data=data, timeout=(20, 300),
-                      headers={"Authorization": f"Bearer {GH}", "Content-Type": "video/mp4"}).json()
+    a = requests.post(rel["upload_url"].split("{")[0], params={"name": name}, data=data, timeout=(20, 300),
+                      headers={"Authorization": f"Bearer {GH}", "Content-Type": mime}).json()
     r = gh("GET", f"/releases/assets/{a['id']}", headers={"Accept": "application/octet-stream"}, allow_redirects=False)
     if "Location" not in r.headers:
         gh("DELETE", f"/releases/assets/{a['id']}")
@@ -156,8 +166,12 @@ def upload(it, data, rid, way):
         raise SystemExit(f"계정 불일치 @{name}")
     s = secret(it)
     opt = dict(media_type="REELS", caption=s["캡션"], thumb_offset=str(int(s["썸네일초"] * 1000)), share_to_feed="true")
-    aid = None
+    aid = pic = None
     try:
+        if s.get("커버그림"):   # 커버 그림이 있으면 '몇 초 장면' 대신 그 그림을 쓴다
+            pic, opt["cover_url"] = temp_url(rid, cover_data(it["id"]), "cover.jpg", "image/jpeg")
+            opt.pop("thumb_offset")
+            say("커버 그림 주소 준비")
         if way == "url":
             aid, url = temp_url(rid, data)
             cid = ig("POST", f"{UID}/media", video_url=url, **opt)["id"]
@@ -187,6 +201,8 @@ def upload(it, data, rid, way):
         if aid:   # 풀린 영상은 인스타가 가져가자마자(또는 실패하면 바로) 지운다
             gh("DELETE", f"/releases/assets/{aid}")
             say("임시 주소 지움")
+        if pic:
+            gh("DELETE", f"/releases/assets/{pic}")
 
 
 def post(pid, dry):
